@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.pcap
+results.zip
+runs.log
