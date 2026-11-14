@@ -100,3 +100,4 @@ fill the router buffer the way loss-based TCP should.
 
 - `dumbbell_topo.py`: Mininet topology with the configurable bottleneck
 - `run_experiments.py`: runs the experiments and saves iperf3 JSON + `manifest.csv`
+- `results/`: our raw data from the full run (375 flows, iperf3 JSON for each + `manifest.csv`)
