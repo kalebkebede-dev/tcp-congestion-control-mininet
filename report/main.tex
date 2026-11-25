@@ -1,0 +1,592 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{basicstyle=\ttfamily\small, breaklines=true, frame=single, columns=fullflexible}
+\setlist{itemsep=2pt, topsep=4pt}
+\newcommand{\placeholder}[1]{\textcolor{red}{[#1]}}
+
+\title{TCP Congestion Control in Mininet:\\Reno vs CUBIC vs BBR\\[4pt]\large CptS 455 Final Project Report}
+\author{Kaleb Kebede \and Melvin Sanare\\Washington State University}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% ---------------------------------------------------------------------------
+\section{Title and Short Description}
+
+We compared three TCP congestion control algorithms, TCP Reno (our baseline), CUBIC, and BBR,
+on an emulated dumbbell network in Mininet with a 10~Mbps bottleneck. We changed the base
+round-trip time (20, 100, and 200~ms) and the random packet loss (0, 0.5, and 2\%) and measured
+throughput, RTT, retransmissions, and fairness, both for a single flow and for two flows sharing
+the bottleneck. In total we ran 375 flows (5 runs of 30 seconds for every condition). All code,
+raw data, and plots are in our repository:
+\url{https://github.com/kalebkebede-dev/tcp-congestion-control-mininet}.
+
+% ---------------------------------------------------------------------------
+\section{Team Members and Contributions}
+
+\begin{itemize}
+  \item \textbf{Kaleb Kebede:} built the Mininet topology (\texttt{dumbbell\_topo.py}) and the
+  experiment automation (\texttt{run\_experiments.py}), set up the Ubuntu VM, ran the full
+  experiment set, and found and fixed the three emulation problems described in
+  Section~\ref{sec:challenges}. Also wrote the README and the first drafts of the slides and report.
+  \item \textbf{Melvin Sanare:} wrote the analysis script (\texttt{analyze\_results.py}), which
+  parses every iperf3 result, computes the summary statistics and Jain's fairness index, and
+  produces all of the plots in this report. Also recorded the demo video. \placeholder{Melvin: add anything else you did}
+\end{itemize}
+
+Both of us worked on the interpretation of the results, the slides, and this report.
+
+% ---------------------------------------------------------------------------
+\section{Objective and Motivation}
+
+\textbf{Objective.} Our question was: \emph{how do Reno, CUBIC, and BBR compare in throughput,
+delay, retransmissions, and fairness as the RTT and the random loss rate change, both alone and
+when two flows share the same bottleneck?}
+
+\textbf{Motivation.} TCP has to decide how fast to send without knowing the capacity of the path.
+Reno and CUBIC use packet loss as their signal of congestion. BBR instead estimates the bottleneck
+bandwidth and the minimum RTT and sends at that rate. CUBIC is the default in Linux, and Google
+moved its own services, including google.com and YouTube, to BBR~\cite{bbr}. That means these
+algorithms share real links with each other. Real paths also have loss that is not caused by
+congestion (for example on wireless links) and long RTTs. We wanted to see, under conditions we
+control, how much these design choices change throughput, how full the router queue gets, and
+whether flows using different algorithms share a link fairly.
+
+% ---------------------------------------------------------------------------
+\section{Background and Related Work}
+
+\textbf{Congestion control vs flow control.} Flow control (the receive window) keeps a sender from
+overrunning the \emph{receiver}. Congestion control keeps senders from overrunning the
+\emph{network}. This project is only about congestion control.
+
+\textbf{TCP Reno.} Reno uses additive increase, multiplicative decrease (AIMD)~\cite{jacobson,rfc5681}.
+After slow start, it grows its congestion window (cwnd) by about one segment per RTT and halves it
+when it detects a loss through three duplicate ACKs (fast retransmit and fast recovery). A
+timeout resets cwnd to one segment.
+
+\textbf{CUBIC.} CUBIC also reacts to loss, but it grows its window as a cubic function of the time
+since the last loss instead of one segment per RTT~\cite{cubicpaper,rfc9438}. After a loss it
+multiplies the window by $\beta = 0.7$. Because the growth depends on time and not on RTT, CUBIC
+gets back to its previous window faster than Reno on paths with long RTTs.
+
+\textbf{BBR.} BBR (Bottleneck Bandwidth and Round-trip propagation time) builds a model of the path
+from two measurements: the maximum delivery rate (an estimate of the bottleneck bandwidth) and the
+minimum RTT~\cite{bbr}. It paces packets at the estimated bandwidth and limits the data in flight to
+a small multiple of the bandwidth-delay product (BDP). A lost packet by itself does not make it slow
+down. The Linux kernel we used has BBR version~1.
+
+\textbf{Mathis model.} For a loss-based TCP like Reno with random loss probability $p$, Mathis et
+al.~\cite{mathis} showed that throughput is about
+\begin{equation}
+  \text{throughput} \approx \frac{\text{MSS}}{\text{RTT}} \cdot \frac{1.22}{\sqrt{p}}.
+\end{equation}
+For example, with MSS = 1448 bytes, RTT = 100~ms, and $p = 0.005$, this gives about 2.0~Mbps,
+no matter how fast the link is.
+
+\textbf{Jain's fairness index.} For $n$ flows with throughputs $x_i$, Jain's index~\cite{jain} is
+\begin{equation}
+  J = \frac{\left(\sum_i x_i\right)^2}{n \sum_i x_i^2}.
+\end{equation}
+For two flows, $J = 1$ means an even split and $J = 0.5$ means one flow got everything.
+
+\textbf{Related work.} Hock et al.~\cite{hock} evaluated BBR experimentally and reported that BBR
+can take most of the bandwidth from loss-based flows, depending on the buffer size, and that it
+causes many retransmissions with shallow buffers. Ware et al.~\cite{ware} modeled how BBR competes
+with loss-based TCP and showed that BBR's share depends mostly on the buffer size and its in-flight
+cap, not on the number of competing flows. Our project is a smaller version of this kind of study,
+done in Mininet, which is designed for running network experiments on one machine~\cite{mininet,handigol}.
+
+% ---------------------------------------------------------------------------
+\section{Final System Architecture}
+
+Figure~\ref{fig:topo} shows our final topology, a dumbbell with one bottleneck.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{figures/topology.png}
+  \caption{Final topology. Senders h1 and h2 run iperf3 clients and receivers h3 and h4 run iperf3
+  servers. The delay is on the sender access links, and the rate limit, buffer, and random loss are
+  on the bottleneck link from s1 to s2.}
+  \label{fig:topo}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Hosts.} h1 and h2 are senders (10.0.0.1 and 10.0.0.2). h3 and h4 are receivers
+  (10.0.0.3 and 10.0.0.4) running iperf3 servers on ports 5201 and 5202.
+  \item \textbf{Switches.} s1 and s2 are Open vSwitch bridges in standalone mode (no controller),
+  so they behave like normal learning switches.
+  \item \textbf{Sender access links.} Each has a netem delay of $d$ in both directions, so the base
+  RTT is $2d$. We used $d = 10, 50, 100$~ms for base RTTs of 20, 100, and 200~ms.
+  \item \textbf{Bottleneck (s1 to s2).} An htb rate limit of 10~Mbps, a buffer of 1~BDP, and netem
+  random loss on the data direction only, so ACKs are never dropped. The reverse direction has the
+  same rate limit and buffer but no loss.
+  \item \textbf{Receiver access links.} No shaping.
+  \item \textbf{Measurement points.} iperf3 on each sender records throughput, RTT, cwnd, and
+  retransmissions (from the kernel's TCP info). With \texttt{--pcap}, tcpdump captures packet
+  headers on s1's bottleneck interface.
+\end{itemize}
+
+For a single flow, h1 sends to h3. For competing flows, h1 sends to h3 and h2 sends to h4 at the
+same time, so both flows share the bottleneck and have the same base RTT.
+
+% ---------------------------------------------------------------------------
+\section{Methodology and Experimental Design}
+
+\textbf{Baseline.} Reno is our baseline, because it is the classic loss-based algorithm that the
+other two were designed to improve on.
+
+\textbf{Fixed parameters.} The bottleneck rate was 10~Mbps and the buffer was 1~BDP at the base RTT
+(17, 84, and 167 packets for 20, 100, and 200~ms). Each flow lasted 30~seconds, and iperf3
+reported every 0.5~seconds.
+
+\textbf{Variables.} We changed the base RTT, the random loss rate, the algorithm, and (for the
+competing set) the pairing of algorithms. Table~\ref{tab:matrix} shows the two experiment sets.
+
+\begin{table}[H]
+  \centering
+  \caption{Experiment sets. Every condition was repeated 5 times.}
+  \label{tab:matrix}
+  \begin{tabular}{llllr}
+    \toprule
+    Set & Algorithms & Base RTT & Loss & Flows \\
+    \midrule
+    Single flow & Reno, CUBIC, BBR & 20, 100, 200 ms & 0, 0.5, 2\% & 135 \\
+    Competing flows & all 6 pairs & 20, 100 ms & 0, 0.5\% & 240 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The six pairs were Reno vs Reno, CUBIC vs CUBIC, BBR vs BBR, Reno vs CUBIC, Reno vs BBR, and
+CUBIC vs BBR. Professor Ishaani suggested keeping the number of conditions small and repeating every
+experiment, so we used 9 single-flow conditions and 4 competing conditions, each run 5 times.
+
+\textbf{Metrics.} For each flow we recorded:
+\begin{itemize}
+  \item \textbf{Throughput:} bytes received divided by the test time (\texttt{end.sum\_received}).
+  \item \textbf{Mean RTT:} the sender's average smoothed RTT. Anything above the base RTT is
+  queueing delay.
+  \item \textbf{Retransmissions:} the number of segments the sender retransmitted in 30~seconds.
+  \item \textbf{Jain's fairness index:} for each competing run, computed from the two flows'
+  throughputs.
+\end{itemize}
+For each condition we report the mean and the sample standard deviation over the 5 runs.
+
+\textbf{Measurement process.} Within each round, the script shuffled the order of the algorithms,
+so no algorithm always ran first or last. It waited 2~seconds between runs.
+
+% ---------------------------------------------------------------------------
+\section{Implementation Details}
+
+\textbf{Topology (\texttt{dumbbell\_topo.py}).} The topology is a Mininet \texttt{Topo} class that
+takes the bottleneck rate, delay, loss, and buffer size as parameters. Mininet's \texttt{TCLink}
+turns these into Linux \texttt{tc} queueing disciplines: htb for the rate and netem for the delay,
+loss, and queue limit. We set the buffer size in packets as
+\[
+  \text{buffer} = \max\left(10,\ \left\lceil \frac{\text{rate} \times \text{base RTT}}{1500 \times 8} \right\rceil\right).
+\]
+
+\textbf{Experiment runner (\texttt{run\_experiments.py}).} For each condition the script:
+\begin{enumerate}
+  \item Builds the network and turns off TSO, GSO, and GRO on the hosts, so tc and netem work on
+  real 1500-byte packets instead of large offloaded segments.
+  \item Starts the iperf3 servers on h3 and h4.
+  \item Runs each algorithm or pair 5 times. Since Mininet hosts share one kernel, we can't set the
+  congestion control system-wide, so each iperf3 client chooses its algorithm with
+  \texttt{-C reno}, \texttt{-C cubic}, or \texttt{-C bbr}.
+  \item Saves one iperf3 JSON file per flow and adds a row to \texttt{manifest.csv} with the
+  settings and the file path.
+  \item Checks the \texttt{sender\_tcp\_congestion} field in each JSON file to confirm the kernel
+  actually used the algorithm we asked for. A run that fails or uses the wrong algorithm is marked
+  as failed. All 375 flows passed.
+\end{enumerate}
+It also has a \texttt{--check} mode that tests the RTT with ping and runs each algorithm briefly,
+and a \texttt{--pcap} option for packet captures. The whole experiment set ran unattended in about
+2.5~hours.
+
+\textbf{Analysis (\texttt{analyze\_results.py}).} This script reads the manifest and every JSON
+file with pandas, computes the per-condition means and standard deviations and Jain's index for
+each competing run, and draws all the plots with matplotlib. It also draws the Mathis model on the
+single-flow throughput plots and the ``base RTT'' and ``base RTT + full buffer'' lines on the RTT
+plots. It does not need Mininet or root, so it runs on any computer.
+
+% ---------------------------------------------------------------------------
+\section{Tools, Techniques, and Standards}
+
+\begin{itemize}
+  \item \textbf{Mininet 2.3}~\cite{mininet,handigol}: network emulation with Linux network namespaces.
+  \item \textbf{Open vSwitch}: the switches s1 and s2.
+  \item \textbf{Linux tc}: htb for rate limiting and netem for delay, loss, and queue limits~\cite{netem}.
+  \item \textbf{iperf3}~\cite{iperf3}: traffic generation and per-flow measurements, with JSON output.
+  \item \textbf{Linux TCP}: Reno, CUBIC, and BBR (version 1, \texttt{tcp\_bbr} module), and the
+  \texttt{ss} tool for inspecting live connections.
+  \item \textbf{tcpdump and Wireshark}: packet-level evidence.
+  \item \textbf{Python 3}, pandas, numpy, matplotlib: automation and analysis.
+  \item \textbf{Ubuntu in VirtualBox 7.2} on a Windows laptop.
+  \item \textbf{Standards}: RFC 5681 (TCP congestion control)~\cite{rfc5681} and RFC 9438
+  (CUBIC)~\cite{rfc9438}.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Testing and Results}
+
+\subsection{Testbed validation}
+Before the full run, we checked that the testbed worked as designed: ping across the network
+showed the expected base RTT, and with no random loss each algorithm reached about 9.5~Mbps on the
+10~Mbps link (the practical maximum after packet headers). Reno and CUBIC also had retransmissions
+with 0\% random loss and an RTT well above the base RTT, which is what we expected from loss-based
+TCP filling the buffer. Getting to this point took several fixes (Section~\ref{sec:challenges}).
+
+\subsection{Single flow: throughput}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{figures/single_throughput_vs_loss.png}
+  \caption{Single-flow throughput vs random loss for each base RTT (mean $\pm$ std over 5 runs).
+  The dotted line is the Mathis model for Reno.}
+  \label{fig:tput}
+\end{figure}
+
+\begin{table}[H]
+  \centering
+  \caption{Single-flow throughput in Mbps (mean $\pm$ std over 5 runs).}
+  \label{tab:tput}
+  \small
+  \begin{tabular}{rrccc}
+    \toprule
+    Base RTT (ms) & Loss & Reno & CUBIC & BBR \\
+    \midrule
+    20 & 0\% & 9.50 $\pm$ 0.00 & 9.53 $\pm$ 0.00 & 9.42 $\pm$ 0.02 \\
+    20 & 0.5\% & 7.78 $\pm$ 0.14 & 7.81 $\pm$ 0.18 & 9.43 $\pm$ 0.00 \\
+    20 & 2\% & 4.00 $\pm$ 0.13 & 3.68 $\pm$ 0.16 & 9.42 $\pm$ 0.02 \\
+    100 & 0\% & 9.43 $\pm$ 0.00 & 9.45 $\pm$ 0.00 & 9.25 $\pm$ 0.02 \\
+    100 & 0.5\% & 1.99 $\pm$ 0.30 & 2.24 $\pm$ 0.43 & 9.24 $\pm$ 0.02 \\
+    100 & 2\% & 1.02 $\pm$ 0.08 & 0.81 $\pm$ 0.05 & 9.08 $\pm$ 0.08 \\
+    200 & 0\% & 9.27 $\pm$ 0.02 & 9.28 $\pm$ 0.00 & 9.02 $\pm$ 0.00 \\
+    200 & 0.5\% & 1.01 $\pm$ 0.28 & 1.82 $\pm$ 0.54 & 8.98 $\pm$ 0.04 \\
+    200 & 2\% & 0.45 $\pm$ 0.06 & 0.62 $\pm$ 0.10 & 8.72 $\pm$ 0.03 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+With no random loss, all three algorithms used almost the whole link (9.0--9.5~Mbps). With random
+loss, Reno and CUBIC dropped sharply, and the drop got worse as the RTT grew. At 100~ms and 0.5\%
+loss, Reno got 1.99~Mbps, CUBIC 2.24~Mbps, and BBR 9.24~Mbps. At 200~ms and 2\% loss, Reno got only
+0.45~Mbps, while BBR still got 8.72~Mbps.
+
+\subsection{Single flow: RTT and retransmissions}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{figures/single_rtt_vs_rtt.png}
+  \caption{Mean RTT seen by the sender vs base RTT. The dashed line is the base RTT (empty queue)
+  and the dotted line is the base RTT plus a full buffer.}
+  \label{fig:rtt}
+\end{figure}
+
+\begin{table}[H]
+  \centering
+  \caption{Single-flow mean RTT (ms) and retransmissions per 30-second run (means over 5 runs).}
+  \label{tab:rtt}
+  \small
+  \begin{tabular}{rrcccccc}
+    \toprule
+     & & \multicolumn{2}{c}{Reno} & \multicolumn{2}{c}{CUBIC} & \multicolumn{2}{c}{BBR} \\
+    \cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+    Base RTT (ms) & Loss & RTT & Retx & RTT & Retx & RTT & Retx \\
+    \midrule
+    20 & 0\% & 31.9 & 116 & 34.8 & 70 & 36.5 & 305 \\
+    20 & 0.5\% & 25.8 & 141 & 23.4 & 129 & 35.9 & 397 \\
+    20 & 2\% & 23.3 & 223 & 22.8 & 201 & 32.5 & 598 \\
+    100 & 0\% & 153.9 & 173 & 173.9 & 231 & 116.3 & 163 \\
+    100 & 0.5\% & 103.4 & 61 & 103.4 & 69 & 115.6 & 260 \\
+    100 & 2\% & 104.9 & 50 & 105.3 & 49 & 108.9 & 640 \\
+    200 & 0\% & 272.8 & 337 & 341.8 & 469 & 221.0 & 308 \\
+    200 & 0.5\% & 203.5 & 17 & 204.1 & 25 & 219.0 & 410 \\
+    200 & 2\% & 206.4 & 24 & 205.1 & 30 & 212.3 & 638 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+With no random loss, CUBIC and Reno filled most of the buffer. At a 100~ms base RTT, the mean RTT was
+174~ms for CUBIC, 154~ms for Reno, and 116~ms for BBR, where a completely full buffer would give
+200~ms. With random loss, all three stayed close to the base RTT, because Reno's and CUBIC's
+windows stayed too small to build a queue. BBR had more retransmissions than Reno and CUBIC in
+7 of the 9 conditions, including every condition with random loss: 163 to 640 per run, compared
+with 17 to 469 for the other two
+(Figure~\ref{fig:retx} in the appendix).
+
+\subsection{Competing flows: fairness}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{figures/competing_fairness.png}
+  \caption{Jain's fairness index for each pair of competing flows (mean $\pm$ std over 5 runs).}
+  \label{fig:fair}
+\end{figure}
+
+\begin{table}[H]
+  \centering
+  \caption{Jain's fairness index, with the mean throughput of flow 1 / flow 2 in Mbps. For mixed
+  pairs, flow 1 is the first algorithm in the name.}
+  \label{tab:fair}
+  \small
+  \begin{tabular}{lcccc}
+    \toprule
+    Pair & 20 ms, 0\% & 20 ms, 0.5\% & 100 ms, 0\% & 100 ms, 0.5\% \\
+    \midrule
+    Reno vs Reno & 0.996 (4.6 / 4.9) & 0.999 (4.7 / 4.7) & 0.985 (5.0 / 4.5) & 0.997 (2.1 / 2.1) \\
+    CUBIC vs CUBIC & 0.999 (4.7 / 4.8) & 0.998 (4.7 / 4.8) & 0.946 (4.2 / 5.2) & 0.986 (2.2 / 2.2) \\
+    BBR vs BBR & 0.995 (4.6 / 4.9) & 0.991 (4.7 / 4.8) & 0.993 (4.4 / 4.9) & 0.964 (5.1 / 4.1) \\
+    Reno vs CUBIC & 0.994 (4.6 / 4.9) & 0.998 (4.9 / 4.6) & 0.978 (4.7 / 4.8) & 0.989 (2.2 / 1.8) \\
+    Reno vs BBR & 0.587 (0.8 / 8.7) & 0.590 (0.8 / 8.7) & 0.736 (1.9 / 7.4) & 0.639 (1.2 / 8.1) \\
+    CUBIC vs BBR & 0.592 (0.8 / 8.6) & 0.602 (0.9 / 8.6) & 0.788 (2.2 / 7.1) & 0.667 (1.4 / 7.9) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{figures/competing_throughput_share.png}
+  \caption{How each pair split the bottleneck (flow 1 on the bottom, flow 2 on top).}
+  \label{fig:share}
+\end{figure}
+
+Two flows using the same algorithm shared the link almost evenly ($J = 0.95$ to $1.0$), and so did
+Reno and CUBIC together. Every pair that put BBR against a loss-based flow was unfair. At 20~ms with
+no loss, BBR got 8.7~Mbps and Reno 0.8~Mbps ($J = 0.59$). At 100~ms and 0.5\% loss, two Reno flows
+or two CUBIC flows together used only about 4~Mbps of the 10~Mbps link.
+
+\subsection{One run over time}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\linewidth]{figures/trace_reno-bbr_rtt100_loss0.5_run2.png}
+  \caption{One typical Reno vs BBR run at 100~ms and 0.5\% loss. Top: data sent so far. Bottom:
+  RTT seen by each sender.}
+  \label{fig:trace}
+\end{figure}
+
+Figure~\ref{fig:trace} shows a typical Reno vs BBR run. BBR averaged 8.17~Mbps and Reno 1.15~Mbps.
+Both flows saw the same RTT, between about 100 and 200~ms, so the difference comes from how each
+algorithm reacts to the random losses, not from the delay.
+
+\subsection{Packet-level evidence}
+
+\placeholder{Add the Wireshark screenshots from the \texttt{--pcap} run (Reno vs BBR, 100~ms,
+0.5\% loss): the retransmission and duplicate ACK counts for each flow, a filtered packet list
+showing a loss followed by duplicate ACKs and a fast retransmit, and the TCP stream graph.}
+
+% ---------------------------------------------------------------------------
+\section{Analysis and Discussion}
+
+\textbf{Random loss hurts loss-based TCP, and RTT makes it worse.} Reno and CUBIC treat every loss
+as a sign of congestion, so random loss keeps cutting their windows even though the link is not
+full. Reno's measured throughput matched the Mathis model closely: 1.99~Mbps measured vs 2.0~Mbps
+predicted at 100~ms and 0.5\% loss, and 1.01 vs 1.0~Mbps at 200~ms. This is also a good sign that
+our testbed behaves the way the theory says it should. Throughput falls as RTT grows because the
+window grows by one segment per RTT, so a longer RTT means a slower recovery after each loss.
+
+\textbf{CUBIC recovers faster on long paths.} At 200~ms and 0.5\% loss, CUBIC got 1.82~Mbps, about
+80\% more than Reno's 1.01~Mbps. CUBIC's window growth depends on time since the last loss, not on
+the RTT, and it only cuts its window to 0.7 instead of 0.5. At 20~ms the two were about the same,
+which matches the idea that CUBIC's advantage shows up on long RTTs.
+
+\textbf{BBR ignores random loss, but it is not free.} BBR kept 8.7--9.4~Mbps in every single-flow
+condition because it paces at its measured bottleneck rate instead of reacting to each loss. With
+no random loss it also kept the queue shorter (116~ms vs 154--174~ms at a 100~ms base RTT). The
+costs were more retransmissions in 7 of the 9 conditions and unfairness to loss-based flows.
+
+\textbf{Why BBR takes the link from Reno and CUBIC.} When the loss-based flow fills the buffer or
+backs off after a loss, BBR does not back off with it. It keeps sending at the rate it measured, so
+it takes the bandwidth the other flow gives up. This matches what Hock et al.~\cite{hock} and Ware
+et al.~\cite{ware} reported. Fairness with BBR was a bit better at 100~ms with no loss ($J = 0.74$
+for Reno vs BBR) than at 20~ms ($J = 0.59$). Since our buffer was always 1~BDP, a longer RTT also meant a bigger
+buffer in packets, which fits Ware et al.'s finding that BBR's share depends on the buffer size.
+
+\textbf{Unexpected behavior.} Two BBR flows at 100~ms and 0.5\% loss had a lower fairness index
+($J = 0.96$, with more variation between runs) and pushed the RTT close to a full buffer, with
+hundreds of retransmissions. This is a known weakness of BBR version~1: each flow limits its data in flight based on its own
+bandwidth estimate, so two flows together can keep more than a BDP of data queued.
+
+\textbf{Sources of error.} Each condition has only 5 runs, and some conditions had large run-to-run
+variation in retransmissions (for example Reno and CUBIC at 100~ms and 0.5\% loss). The emulation
+runs on one VM, so CPU scheduling can add timing noise. The iperf3 RTT is the sender's smoothed
+RTT, which averages over short spikes. Throughput includes the slow-start phase at the beginning
+of each 30-second run.
+
+\textbf{Do the results support our conclusions?} For the main findings, yes: the throughput and
+fairness differences between the algorithms are much larger than the standard deviations, and
+Reno's results match an independent model. The smaller differences, like Reno vs CUBIC at 20~ms,
+are within the noise, so we don't draw conclusions from them.
+
+% ---------------------------------------------------------------------------
+\section{Optimization or Refinement}
+
+The topology changed twice after our first tests. In the first version, the delay, rate limit,
+and loss were all on the bottleneck link. In the second, we moved the delay to the receiver access
+links. In the final version, the delay is on the sender access links. Each change fixed a problem
+we measured (Section~\ref{sec:challenges}). After the final change, a single flow reached about
+9.5~Mbps (up from about 6~Mbps), and Reno and CUBIC filled the router buffer the way loss-based TCP
+should. We also made the check mode run longer flows (15~seconds instead of 8), because 8-second
+flows were dominated by slow start and gave misleadingly low numbers.
+
+% ---------------------------------------------------------------------------
+\section{Challenges and Resolutions}
+\label{sec:challenges}
+
+Our first results showed all three algorithms with almost the same throughput, about 6~Mbps on a
+10~Mbps link. Since that didn't match the theory, we debugged it one layer at a time and found
+three separate problems.
+
+\textbf{1. VirtualBox running on Hyper-V.} On the Windows host, VirtualBox was running through
+Hyper-V (shown as ``native API'' in the VM's status bar) because Windows' Memory Integrity feature
+uses the hypervisor. In that mode the VM's timers were too imprecise for tc's rate limiting, and the
+shaper released packets in bursts. A 15-second iperf3 test without any delay alternated between
+about 11.5 and 5.3~Mbps every second. \emph{Fix:} we turned off Memory Integrity and ran
+\texttt{bcdedit /set hypervisorlaunchtype off}, so VirtualBox used VT-x directly.
+
+\textbf{2. htb and netem on the same interface.} Mininet puts the rate limiter (htb) and the delay
+(netem) on the same interface, with netem inside htb. htb can only send when netem has a packet
+whose delay is over, and while it waits it loses sending credit. A 10~Mbps link with no delay gave
+9.04~Mbps, but with 25~ms of delay it gave only 5.77~Mbps. \emph{Fix:} we put the rate limit and the
+delay on different links. We measured this while the VM was still running on Hyper-V, so we can't
+fully separate this effect from problem~1. We kept the rate limit and the delay apart anyway, because
+it keeps the router buffer separate from the propagation delay.
+
+\textbf{3. TCP Small Queues in a shared kernel.} After the second fix, throughput was still low, and
+Reno had 0 retransmissions and an RTT only slightly above the base RTT, which meant it was not
+filling the buffer. Using \texttt{ss -tin} during a run, we saw Reno with a cwnd of 103 packets but
+only 45 packets in flight, with plenty of unsent data waiting and no receive-window or send-buffer
+limit. The cause was Linux TCP Small Queues (TSQ), which keeps a sender from queuing too much data
+in its own host's queues. Since all Mininet hosts share one kernel, TSQ counted packets sitting in
+the bottleneck queue as the sender's own. netem releases a packet from this accounting when the
+packet enters netem, so with the delay on the receiver side, nothing released the packets before
+the bottleneck. \emph{Fix:} we moved the delay to the sender access links, so packets pass through
+netem before they reach the bottleneck. After this, Reno and CUBIC filled the buffer and reached
+about 9.5~Mbps.
+
+% ---------------------------------------------------------------------------
+\section{Constraints and Limitations}
+
+\begin{itemize}
+  \item \textbf{Emulation, not real hardware.} Everything ran in one VM. Real routers, NICs, and
+  links can behave differently.
+  \item \textbf{One simple topology.} We used one 10~Mbps bottleneck with a fixed 1-BDP buffer.
+  Results with deeper or shallower buffers, or faster links, could be different.
+  \item \textbf{At most two flows, with the same RTT.} We did not test flows with different RTTs
+  or more than two flows.
+  \item \textbf{Simple loss model.} netem drops packets randomly and independently. Real loss, like
+  on Wi-Fi, is often bursty.
+  \item \textbf{BBR version 1 only.} Newer versions of BBR were designed to fix some of the fairness
+  and retransmission problems we saw.
+  \item \textbf{Short flows and few runs.} 30-second flows include slow start, and 5 runs per
+  condition is enough for the large differences but not for small ones.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Conclusion and Future Work}
+
+We built an automated Mininet testbed and ran 375 flows to compare Reno, CUBIC, and BBR. With no
+random loss, all three used the full link, but Reno and CUBIC filled the router buffer and BBR kept
+the queue shorter. Random loss cut Reno's and CUBIC's throughput sharply, especially at long RTTs,
+and Reno matched the Mathis model. CUBIC recovered better than Reno on long paths. BBR kept about
+9~Mbps in every condition, but it had more retransmissions and took most of the bandwidth when it
+shared the link with Reno or CUBIC. No algorithm was best in every way: the right choice depends on
+the path and on which other flows share it.
+
+We also learned that the testbed itself has to be validated. Our first results looked believable
+but were wrong because of the hypervisor, the qdisc layout, and TCP Small Queues.
+
+\textbf{Future work.}
+\begin{itemize}
+  \item Test newer BBR versions (BBRv2 or BBRv3) to see whether the fairness problems go away.
+  \item Use flows with different RTTs, and more than two flows.
+  \item Vary the buffer size (for example 0.5, 2, and 4~BDP).
+  \item Add active queue management such as fq\_codel on the bottleneck.
+  \item Use a bursty loss model to imitate wireless links.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\begin{thebibliography}{99}
+
+\bibitem{jacobson} V. Jacobson, ``Congestion avoidance and control,'' in \emph{Proc. ACM SIGCOMM},
+1988.
+
+\bibitem{rfc5681} M. Allman, V. Paxson, and E. Blanton, ``TCP Congestion Control,'' RFC 5681,
+IETF, 2009.
+
+\bibitem{cubicpaper} S. Ha, I. Rhee, and L. Xu, ``CUBIC: A new TCP-friendly high-speed TCP
+variant,'' \emph{ACM SIGOPS Operating Systems Review}, vol. 42, no. 5, 2008.
+
+\bibitem{rfc9438} L. Xu, S. Ha, I. Rhee, V. Goel, and L. Eggert, ``CUBIC for Fast and
+Long-Distance Networks,'' RFC 9438, IETF, 2023.
+
+\bibitem{bbr} N. Cardwell, Y. Cheng, C. S. Gunn, S. H. Yeganeh, and V. Jacobson, ``BBR:
+Congestion-based congestion control,'' \emph{ACM Queue}, vol. 14, no. 5, 2016.
+
+\bibitem{mathis} M. Mathis, J. Semke, J. Mahdavi, and T. Ott, ``The macroscopic behavior of the
+TCP congestion avoidance algorithm,'' \emph{ACM SIGCOMM Computer Communication Review}, vol. 27,
+no. 3, 1997.
+
+\bibitem{jain} R. Jain, D. Chiu, and W. Hawe, ``A quantitative measure of fairness and
+discrimination for resource allocation in shared computer systems,'' DEC Technical Report
+DEC-TR-301, 1984.
+
+\bibitem{hock} M. Hock, R. Bless, and M. Zitterbart, ``Experimental evaluation of BBR congestion
+control,'' in \emph{Proc. IEEE ICNP}, 2017.
+
+\bibitem{ware} R. Ware, M. K. Mukerjee, S. Seshan, and J. Sherry, ``Modeling BBR's interactions
+with loss-based congestion control,'' in \emph{Proc. ACM IMC}, 2019.
+
+\bibitem{mininet} B. Lantz, B. Heller, and N. McKeown, ``A network in a laptop: Rapid prototyping
+for software-defined networks,'' in \emph{Proc. ACM HotNets}, 2010.
+
+\bibitem{handigol} N. Handigol, B. Heller, V. Jeyakumar, B. Lantz, and N. McKeown, ``Reproducible
+network experiments using container-based emulation,'' in \emph{Proc. ACM CoNEXT}, 2012.
+
+\bibitem{netem} Linux manual page, \texttt{tc-netem(8)}: Network Emulator.
+
+\bibitem{iperf3} ESnet, iperf3, \url{https://software.es.net/iperf/}.
+
+\end{thebibliography}
+
+% ---------------------------------------------------------------------------
+\appendix
+\section{Appendix}
+
+\subsection{Retransmissions}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{figures/single_retransmits_vs_loss.png}
+  \caption{Single-flow retransmissions per 30-second run vs random loss.}
+  \label{fig:retx}
+\end{figure}
+
+\subsection{Commands to reproduce}
+
+\begin{lstlisting}
+sudo apt install -y mininet openvswitch-switch iperf3 tcpdump ethtool
+sudo systemctl enable --now openvswitch-switch
+sudo modprobe tcp_bbr
+sudo python3 run_experiments.py --check
+sudo python3 run_experiments.py --mode single
+sudo python3 run_experiments.py --mode compete --delays 10 50 --losses 0 0.5
+sudo chown -R $USER results
+python3 analyze_results.py
+\end{lstlisting}
+
+\end{document}
