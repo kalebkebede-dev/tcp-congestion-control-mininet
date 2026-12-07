@@ -18,6 +18,9 @@ results/               raw data from our full run (375 flows)
   manifest.csv         one row per flow: settings + path to its iperf3 JSON file
   single/, compete/    iperf3 JSON files, one folder per test condition
 analysis/              output of analyze_results.py
+capture/               packet capture of one Reno vs BBR run + pcap_analysis.py
+report/                final report (LaTeX source, figures, PDF)
+diagrams/              topology diagram
   *.csv                per-flow results, per-condition summaries, fairness
   plots/*.png          graphs
 ```
@@ -152,6 +155,24 @@ Fields used from each iperf3 JSON file:
 Jain's fairness index for a pair is `(x1 + x2)^2 / (2 * (x1^2 + x2^2))`, where x is throughput.
 1.0 means a perfectly even split, 0.5 means one flow got everything. The single-flow plots also
 show the Mathis model for Reno, MSS/RTT × 1.22/√p, as a reference.
+
+## Packet capture
+
+`capture/` has a header-only capture from one extra Reno vs BBR run (100 ms base RTT, 0.5% loss),
+made with:
+
+```bash
+sudo python3 run_experiments.py --mode compete --pairs reno:bbr --delays 50 --losses 0.5 --runs 1 --pcap
+```
+
+`python3 capture/pcap_analysis.py` (needs `pip install dpkt matplotlib`) counts retransmissions and
+duplicate ACKs per flow and draws `capture/packet_evidence.png`. The `.pcap` file also opens in
+Wireshark. It only contains traffic between the emulated hosts (10.0.0.x).
+
+| Flow | Data segments | Retransmissions | Duplicate ACKs | Data delivered |
+|---|---|---|---|---|
+| Reno | 2,348 | 41 | 248 | 3.4 MB |
+| BBR | 21,934 | 321 | 7,627 | 31.6 MB |
 
 ## Main results
 

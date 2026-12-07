@@ -232,7 +232,7 @@ plots. It does not need Mininet or root, so it runs on any computer.
   \item \textbf{iperf3}~\cite{iperf3}: traffic generation and per-flow measurements, with JSON output.
   \item \textbf{Linux TCP}: Reno, CUBIC, and BBR (version 1, \texttt{tcp\_bbr} module), and the
   \texttt{ss} tool for inspecting live connections.
-  \item \textbf{tcpdump and Wireshark}: packet-level evidence.
+  \item \textbf{tcpdump and dpkt}: packet capture and a short Python script to count retransmissions and duplicate ACKs (the capture also opens in Wireshark).
   \item \textbf{Python 3}, pandas, numpy, matplotlib: automation and analysis.
   \item \textbf{Ubuntu in VirtualBox 7.2} on a Windows laptop.
   \item \textbf{Standards}: RFC 5681 (TCP congestion control)~\cite{rfc5681} and RFC 9438
@@ -385,9 +385,44 @@ algorithm reacts to the random losses, not from the delay.
 
 \subsection{Packet-level evidence}
 
-\placeholder{Add the Wireshark screenshots from the \texttt{--pcap} run (Reno vs BBR, 100~ms,
-0.5\% loss): the retransmission and duplicate ACK counts for each flow, a filtered packet list
-showing a loss followed by duplicate ACKs and a fast retransmit, and the TCP stream graph.}
+To check the results at the packet level, we ran one extra Reno vs BBR experiment (100~ms base
+RTT, 0.5\% loss) with \texttt{--pcap}, which captures packet headers on s1's bottleneck interface.
+The capture shows data packets after the bottleneck and the ACKs coming back. Packets dropped by
+netem never reach the capture, so we counted a segment as a retransmission when its sequence number
+was below the highest one we had already seen (the same rule Wireshark uses), and an ACK as a
+duplicate when it repeated the previous ACK number. The script is \texttt{capture/pcap\_analysis.py}
+in our repository.
+
+\begin{table}[H]
+  \centering
+  \caption{Counts from the packet capture (one 30-second run, 100~ms, 0.5\% loss).}
+  \label{tab:pcap}
+  \begin{tabular}{lrrrr}
+    \toprule
+    Flow & Data segments & Retransmissions & Duplicate ACKs & Data delivered \\
+    \midrule
+    Reno & 2{,}348 & 41 & 248 & 3.4 MB \\
+    BBR & 21{,}934 & 321 & 7{,}627 & 31.6 MB \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{figures/packet_evidence.png}
+  \caption{From the packet capture. Left: data acknowledged over time for each flow. Right: one
+  Reno loss event, with the cumulative ACK, the duplicate ACKs, and the two fast retransmissions.}
+  \label{fig:pcap}
+\end{figure}
+
+The retransmission counts line up with what iperf3 reported for the same run (41 vs 42 for Reno,
+321 vs 321 for BBR), so the capture and the kernel's own counters agree. The zoom in Figure~\ref{fig:pcap} shows
+Reno's loss recovery: two segments in the same window were lost, so the receiver kept repeating the
+same ACK number (16 duplicate ACKs in this window). After three duplicate ACKs, Reno fast
+retransmitted the first missing segment. The ACK then moved forward only to the second gap, so Reno
+retransmitted that segment too, and the cumulative ACK jumped forward. After this, Reno sent with a
+smaller window. BBR had almost 8 times as many retransmissions, but because it does not cut its
+rate on loss, it delivered more than 9 times as much data.
 
 % ---------------------------------------------------------------------------
 \section{Analysis and Discussion}

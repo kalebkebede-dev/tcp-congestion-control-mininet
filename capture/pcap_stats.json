@@ -1,0 +1,16 @@
+{
+ "Reno": {
+  "data_pkts": 2348,
+  "retransmissions": 41,
+  "dup_acks": 248,
+  "acks": 1399,
+  "acked_MB": 3.4
+ },
+ "BBR": {
+  "data_pkts": 21934,
+  "retransmissions": 321,
+  "dup_acks": 7627,
+  "acks": 13745,
+  "acked_MB": 31.59
+ }
+}
