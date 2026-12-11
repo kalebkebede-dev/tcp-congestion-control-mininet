@@ -18,11 +18,11 @@ results/               raw data from our full run (375 flows)
   manifest.csv         one row per flow: settings + path to its iperf3 JSON file
   single/, compete/    iperf3 JSON files, one folder per test condition
 analysis/              output of analyze_results.py
-capture/               packet capture of one Reno vs BBR run + pcap_analysis.py
-report/                final report (LaTeX source, figures, PDF)
-diagrams/              topology diagram
   *.csv                per-flow results, per-condition summaries, fairness
   plots/*.png          graphs
+capture/               packet capture of one Reno vs BBR run + pcap_analysis.py
+diagrams/              topology diagram
+report/                final report (LaTeX source, figures, PDF)
 ```
 
 ## Topology
